@@ -1,6 +1,6 @@
 # Maintainer: Your Name <you@example.com>
 
-pkgname=xdg-desktop-portal-gnome-rustdesk-whitelist
+pkgname=xdg-desktop-portal-gnome-screencast-whitelist
 _pkgname=xdg-desktop-portal-gnome
 pkgver=50.0
 pkgrel=1
@@ -39,7 +39,7 @@ backup=('etc/xdg/xdg-desktop-portal-gnome/screencast.conf')
 source=(
   "git+https://gitlab.gnome.org/GNOME/${_pkgname}.git?signed#tag=${pkgver/[a-z]/.&}"
   "git+https://gitlab.gnome.org/GNOME/libgxdp.git#commit=e68375c7aced97705953b8e3b30af9f17991153b"
-  'rustdesk-screencast-whitelist.patch'
+  'screencast-whitelist.patch'
   'screencast.conf.example'
 )
 sha256sums=(
@@ -55,7 +55,7 @@ validpgpkeys=(
 
 prepare() {
   cd "${_pkgname}"
-  patch -Np1 -i "${srcdir}/rustdesk-screencast-whitelist.patch"
+  patch -Np1 -i "${srcdir}/screencast-whitelist.patch"
 }
 
 build() {
