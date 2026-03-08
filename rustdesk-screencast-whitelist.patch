@@ -1,0 +1,363 @@
+diff --git a/src/screencast.c b/src/screencast.c
+index be9354f..2bd2bd6 100644
+--- a/src/screencast.c
++++ b/src/screencast.c
+@@ -41,6 +41,9 @@
+ #define MONITOR_TYPE "s"
+ #define WINDOW_TYPE "(ss)"
+ #define VIRTUAL_TYPE "b"
++#define SCREEN_CAST_WHITELIST_CONFIG_PATH "xdg-desktop-portal-gnome/screencast.conf"
++#define SCREEN_CAST_WHITELIST_GROUP "ScreenCast"
++#define SCREEN_CAST_WHITELIST_KEY "auto-allow-app-ids"
+ 
+ typedef struct _ScreenCastDialogHandle ScreenCastDialogHandle;
+ 
+@@ -91,6 +94,251 @@ static GnomeScreenCast *gnome_screen_cast;
+ GType screen_cast_session_get_type (void);
+ G_DEFINE_TYPE (ScreenCastSession, screen_cast_session, session_get_type ())
+ 
++static gboolean
++config_has_whitelisted_identifier (const char *config_path,
++                                   const char *identifier)
++{
++  g_autoptr(GKeyFile) key_file = NULL;
++  g_auto(GStrv) whitelisted_identifiers = NULL;
++  g_autoptr(GError) error = NULL;
++  gsize n_identifiers = 0;
++
++  if (!g_file_test (config_path, G_FILE_TEST_IS_REGULAR))
++    return FALSE;
++
++  key_file = g_key_file_new ();
++  if (!g_key_file_load_from_file (key_file, config_path, G_KEY_FILE_NONE, &error))
++    {
++      g_warning ("Failed to load screen cast whitelist config '%s': %s",
++                 config_path,
++                 error->message);
++      return FALSE;
++    }
++
++  whitelisted_identifiers =
++    g_key_file_get_string_list (key_file,
++                                SCREEN_CAST_WHITELIST_GROUP,
++                                SCREEN_CAST_WHITELIST_KEY,
++                                &n_identifiers,
++                                &error);
++  if (error)
++    {
++      if (g_error_matches (error, G_KEY_FILE_ERROR, G_KEY_FILE_ERROR_GROUP_NOT_FOUND) ||
++          g_error_matches (error, G_KEY_FILE_ERROR, G_KEY_FILE_ERROR_KEY_NOT_FOUND))
++        return FALSE;
++
++      g_warning ("Failed to parse screen cast whitelist config '%s': %s",
++                 config_path,
++                 error->message);
++      return FALSE;
++    }
++
++  for (gsize i = 0; i < n_identifiers; i++)
++    {
++      if (g_strcmp0 (g_strstrip (whitelisted_identifiers[i]), identifier) == 0)
++        return TRUE;
++    }
++
++  return FALSE;
++}
++
++static gboolean
++is_identifier_whitelisted_for_auto_approve (const char *identifier)
++{
++  const char * const *system_config_dirs;
++  g_autofree char *config_path = NULL;
++
++  if (!identifier || identifier[0] == '\0')
++    return FALSE;
++
++  config_path = g_build_filename (g_get_user_config_dir (),
++                                  SCREEN_CAST_WHITELIST_CONFIG_PATH,
++                                  NULL);
++  if (config_has_whitelisted_identifier (config_path, identifier))
++    return TRUE;
++
++  system_config_dirs = g_get_system_config_dirs ();
++  for (guint i = 0; system_config_dirs && system_config_dirs[i]; i++)
++    {
++      g_autofree char *system_config_path = NULL;
++
++      system_config_path = g_build_filename (system_config_dirs[i],
++                                             SCREEN_CAST_WHITELIST_CONFIG_PATH,
++                                             NULL);
++      if (config_has_whitelisted_identifier (system_config_path, identifier))
++        return TRUE;
++    }
++
++  return FALSE;
++}
++
++static gboolean
++lookup_sender_pid (GDBusMethodInvocation *invocation,
++                   const char            *sender,
++                   guint32               *out_pid)
++{
++  g_autoptr(GError) error = NULL;
++  g_autoptr(GVariant) reply = NULL;
++  GDBusConnection *connection;
++  guint32 pid;
++
++  if (!invocation || !sender || sender[0] == '\0')
++    return FALSE;
++
++  connection = g_dbus_method_invocation_get_connection (invocation);
++  reply = g_dbus_connection_call_sync (connection,
++                                       "org.freedesktop.DBus",
++                                       "/org/freedesktop/DBus",
++                                       "org.freedesktop.DBus",
++                                       "GetConnectionUnixProcessID",
++                                       g_variant_new ("(s)", sender),
++                                       G_VARIANT_TYPE ("(u)"),
++                                       G_DBUS_CALL_FLAGS_NONE,
++                                       -1,
++                                       NULL,
++                                       &error);
++  if (!reply)
++    {
++      g_warning ("Failed to resolve sender '%s' to pid: %s",
++                 sender,
++                 error->message);
++      return FALSE;
++    }
++
++  g_variant_get (reply, "(u)", &pid);
++  if (pid == 0)
++    return FALSE;
++
++  *out_pid = pid;
++  return TRUE;
++}
++
++static char *
++sender_from_portal_handle (const char *portal_handle)
++{
++  static const char *request_prefix =
++    "/org/freedesktop/portal/desktop/request/";
++  static const char *session_prefix =
++    "/org/freedesktop/portal/desktop/session/";
++  const char *prefix = NULL;
++  const char *encoded_sender;
++  const char *slash;
++  g_autofree char *decoded_sender = NULL;
++
++  if (!portal_handle || portal_handle[0] == '\0')
++    return NULL;
++
++  if (g_str_has_prefix (portal_handle, request_prefix))
++    prefix = request_prefix;
++  else if (g_str_has_prefix (portal_handle, session_prefix))
++    prefix = session_prefix;
++  else
++    return NULL;
++
++  encoded_sender = portal_handle + strlen (prefix);
++  slash = strchr (encoded_sender, '/');
++  if (!slash || slash == encoded_sender)
++    return NULL;
++
++  decoded_sender = g_strndup (encoded_sender, slash - encoded_sender);
++  if (decoded_sender[0] == '_')
++    memmove (decoded_sender, decoded_sender + 1, strlen (decoded_sender));
++
++  for (char *p = decoded_sender; p && *p; p++)
++    {
++      if (*p == '_')
++        *p = '.';
++    }
++
++  if (decoded_sender[0] == '\0')
++    return NULL;
++
++  return g_strconcat (":", decoded_sender, NULL);
++}
++
++static char *
++get_pid_binary_name (guint32 pid)
++{
++  g_autofree char *exe_link = NULL;
++  g_autofree char *proc_exe = NULL;
++  g_autofree char *proc_comm = NULL;
++  g_autofree char *comm = NULL;
++  g_autoptr(GError) error = NULL;
++
++  proc_exe = g_strdup_printf ("/proc/%u/exe", pid);
++  exe_link = g_file_read_link (proc_exe, &error);
++  if (exe_link && exe_link[0] != '\0')
++    return g_path_get_basename (exe_link);
++
++  g_clear_error (&error);
++  proc_comm = g_strdup_printf ("/proc/%u/comm", pid);
++  if (g_file_get_contents (proc_comm, &comm, NULL, &error) && comm)
++    {
++      char *trimmed = g_strstrip (comm);
++      if (trimmed[0] != '\0')
++        return g_strdup (trimmed);
++    }
++
++  return NULL;
++}
++
++static gboolean
++is_sender_whitelisted_for_auto_approve (GDBusMethodInvocation *invocation,
++                                        const char            *sender)
++{
++  guint32 pid = 0;
++  g_autofree char *binary_name = NULL;
++
++  if (!lookup_sender_pid (invocation, sender, &pid))
++    return FALSE;
++
++  binary_name = get_pid_binary_name (pid);
++  if (!binary_name || binary_name[0] == '\0')
++    return FALSE;
++
++  if (is_identifier_whitelisted_for_auto_approve (binary_name))
++    {
++      g_debug ("Auto-approving screen cast by sender binary whitelist: '%s' (pid %u)",
++               binary_name,
++               pid);
++      return TRUE;
++    }
++
++  return FALSE;
++}
++
++static gboolean
++is_request_whitelisted_for_auto_approve (GDBusMethodInvocation *invocation,
++                                         const char            *sender,
++                                         const char            *app_id,
++                                         const char            *request_handle,
++                                         const char            *session_handle)
++{
++  g_autofree char *request_sender = NULL;
++  g_autofree char *session_sender = NULL;
++
++  if (is_identifier_whitelisted_for_auto_approve (app_id))
++    {
++      g_debug ("Auto-approving screen cast by app id whitelist: '%s'", app_id);
++      return TRUE;
++    }
++
++  request_sender = sender_from_portal_handle (request_handle);
++  if (request_sender &&
++      is_sender_whitelisted_for_auto_approve (invocation, request_sender))
++    return TRUE;
++
++  session_sender = sender_from_portal_handle (session_handle);
++  if (session_sender &&
++      is_sender_whitelisted_for_auto_approve (invocation, session_sender))
++    return TRUE;
++
++  if (is_sender_whitelisted_for_auto_approve (invocation, sender))
++    return TRUE;
++
++  return FALSE;
++}
++
+ static gboolean
+ is_screen_cast_session (Session *session)
+ {
+@@ -509,6 +757,64 @@ screen_cast_stream_info_free (ScreenCastStreamInfo *info)
+   g_free (info);
+ }
+ 
++static Monitor *
++find_default_monitor (void)
++{
++  DisplayStateTracker *display_state_tracker = display_state_tracker_get ();
++  GList *logical_monitors;
++  GList *l;
++
++  logical_monitors =
++    display_state_tracker_get_logical_monitors (display_state_tracker);
++  for (l = logical_monitors; l; l = l->next)
++    {
++      LogicalMonitor *logical_monitor = l->data;
++      GList *monitors = logical_monitor_get_monitors (logical_monitor);
++
++      if (monitors)
++        return monitors->data;
++    }
++
++  return NULL;
++}
++
++static GPtrArray *
++create_default_streams_for_auto_approve (ScreenCastSession *screen_cast_session)
++{
++  g_autoptr(GPtrArray) streams = NULL;
++  ScreenCastStreamInfo *info;
++  uint32_t id = 0;
++
++  streams =
++    g_ptr_array_new_with_free_func ((GDestroyNotify) screen_cast_stream_info_free);
++
++  if (screen_cast_session->select.source_types.monitor)
++    {
++      Monitor *monitor = find_default_monitor ();
++
++      if (monitor)
++        {
++          info = g_new0 (ScreenCastStreamInfo, 1);
++          info->type = SCREEN_CAST_SOURCE_TYPE_MONITOR;
++          info->data.monitor = monitor_dup (monitor);
++          info->id = id++;
++          g_ptr_array_add (streams, info);
++          return g_steal_pointer (&streams);
++        }
++    }
++
++  if (screen_cast_session->select.source_types.virtual_monitor)
++    {
++      info = g_new0 (ScreenCastStreamInfo, 1);
++      info->type = SCREEN_CAST_SOURCE_TYPE_VIRTUAL;
++      info->id = id++;
++      g_ptr_array_add (streams, info);
++      return g_steal_pointer (&streams);
++    }
++
++  return NULL;
++}
++
+ GPtrArray *
+ restore_screen_cast_streams (GVariantIter        *streams_iter,
+                              ScreenCastSelection *screen_cast_selection)
+@@ -668,6 +974,31 @@ handle_start (XdpImplScreenCast     *object,
+ 
+   if (!restore_stream_from_data (screen_cast_session))
+     {
++      if (is_request_whitelisted_for_auto_approve (invocation,
++                                                   sender,
++                                                   arg_app_id,
++                                                   arg_handle,
++                                                   arg_session_handle))
++        {
++          g_autoptr(GError) error = NULL;
++          g_autoptr(GPtrArray) streams = NULL;
++
++          streams = create_default_streams_for_auto_approve (screen_cast_session);
++          if (streams)
++            {
++              if (!start_session (screen_cast_session, streams, &error))
++                {
++                  g_warning ("Failed to auto-start whitelisted screen cast session: %s",
++                             error->message);
++                  goto err;
++                }
++
++              return TRUE;
++            }
++
++          g_warning ("Whitelisted request has no default stream candidate; falling back to dialog");
++        }
++
+       ScreenCastDialogHandle *dialog_handle;
+ 
+       dialog_handle = create_screen_cast_dialog (screen_cast_session,

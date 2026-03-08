@@ -1,0 +1,12 @@
+# xdg-desktop-portal-gnome ScreenCast whitelist
+#
+# Semicolon-separated identifiers.
+# The patched backend matches in this order:
+# 1) D-Bus app_id (when provided by caller)
+# 2) Caller executable name (fallback; e.g. "rustdesk")
+#
+# Put only applications you trust. Any matched app can bypass the
+# interactive ScreenCast consent dialog.
+
+[ScreenCast]
+auto-allow-app-ids=rustdesk;org.rustdesk.RustDesk;com.rustdesk.RustDesk
